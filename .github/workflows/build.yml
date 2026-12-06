@@ -32,7 +32,9 @@ jobs:
 
       - name: Inject nt35590 driver + prepare config
         working-directory: kernel
-        run: bash "$GITHUB_WORKSPACE/assets/apply_patch.sh"
+        run: |
+          bash "$GITHUB_WORKSPACE/assets/apply_patch.sh"
+          sed -i 's|linux/device-id/of.h|linux/of.h|' drivers/gpu/drm/panel/msm8916-generated/panel-lenovo-nt35590.c
 
       - name: Build kernel (Image.gz)
         working-directory: kernel
