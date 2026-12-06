@@ -1,0 +1,59 @@
+name: Build nt35590 boot.img (Lenovo TB-7703N)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Extract build assets from the uploaded zip
+        run: |
+          unzip -o repo/nt35590_cloud_build.zip -d assets
+          echo "==> assets:"; ls -l assets
+
+      - name: Checkout kernel source (v6.12.1-msm8916)
+        uses: actions/checkout@v4
+        with:
+          repository: msm8916-mainline/linux
+          ref: v6.12.1-msm8916
+          path: kernel
+
+      - name: Install aarch64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev python3 unzip
+
+      - name: Inject nt35590 driver + prepare config
+        working-directory: kernel
+        run: bash "$GITHUB_WORKSPACE/assets/apply_patch.sh"
+
+      - name: Build kernel (Image.gz)
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make olddefconfig
+          make -j$(nproc) Image.gz
+
+      - name: Repack boot.img
+        run: |
+          python3 assets/repack_bootimg.py \
+            kernel/arch/arm64/boot/Image.gz \
+            assets/nt35590_dtb.bin \
+            assets/ramdisk.gz \
+            boot_nt35590.img
+          ls -l boot_nt35590.img
+
+      - name: Upload boot.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot_nt35590
+          path: boot_nt35590.img
+          if-no-files-found: error
