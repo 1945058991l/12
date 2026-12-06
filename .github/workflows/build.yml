@@ -34,7 +34,24 @@ jobs:
         working-directory: kernel
         run: |
           bash "$GITHUB_WORKSPACE/assets/apply_patch.sh"
-          sed -i 's|linux/device-id/of.h|linux/of.h|' drivers/gpu/drm/panel/msm8916-generated/panel-lenovo-nt35590.c
+          P=drivers/gpu/drm/panel/msm8916-generated/panel-lenovo-nt35590.c
+          # 修 1: 生成器错误的 include 路径
+          sed -i 's|linux/device-id/of.h|linux/of.h|' "$P"
+          # 修 2: 6.13+ devm panel API -> 6.12 兼容 API
+          python3 - "$P" <<'PYEOF'
+          import sys
+          p=sys.argv[1]
+          s=open(p,encoding='utf8').read()
+          old1='\tctx = devm_drm_panel_alloc(dev, struct nt35590, panel,\n\t\t\t\t   &nt35590_panel_funcs,\n\t\t\t\t   DRM_MODE_CONNECTOR_DSI);\n\tif (IS_ERR(ctx))\n\t\treturn PTR_ERR(ctx);'
+          new1='\tctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);\n\tif (!ctx)\n\t\treturn -ENOMEM;\n\tdrm_panel_init(&ctx->panel, dev, &nt35590_panel_funcs,\n\t\t\t       DRM_MODE_CONNECTOR_DSI);'
+          old2='\tret = devm_drm_panel_add(dev, &ctx->panel);\n\tif (ret)\n\t\treturn ret;'
+          new2='\tdrm_panel_add(&ctx->panel);'
+          assert old1 in s, 'alloc pattern not found'
+          assert old2 in s, 'add pattern not found'
+          s=s.replace(old1,new1).replace(old2,new2)
+          open(p,'w',encoding='utf8').write(s)
+          print('6.12 API compat patch applied')
+          PYEOF
 
       - name: Build kernel (Image.gz)
         working-directory: kernel
