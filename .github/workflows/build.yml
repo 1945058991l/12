@@ -58,8 +58,18 @@ jobs:
         run: |
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
+          # 关键：消除 dirty git tree，否则 setlocalversion 会把 vermagic 加 "+" 后缀，
+          # 导致 ramdisk 里预编译的 msm.ko 等模块 vermagic 不匹配而加载失败(黑屏)。
+          rm -rf .git
           make olddefconfig
-          make -j$(nproc) Image.gz
+          make LOCALVERSION= -j$(nproc) Image.gz
+          # 校验 vermagic 必须无 "+" 后缀（否则 ramdisk 的 msm.ko 会加载失败）
+          VERM=$(strings arch/arm64/boot/Image | grep -m1 'msm8916.*mod_unload' || true)
+          echo "kernel vermagic: $VERM"
+          if echo "$VERM" | grep -q 'msm8916+'; then
+            echo "ERROR: vermagic still has '+' suffix, modules will fail to load!"
+            exit 1
+          fi
 
       - name: Repack boot.img
         run: |
