@@ -49,8 +49,12 @@ jobs:
           assert old1 in s, 'alloc pattern not found'
           assert old2 in s, 'add pattern not found'
           s=s.replace(old1,new1).replace(old2,new2)
+          # 修 3: DSI host endpoint data-lanes=<0 1 2> => num_data_lanes=3
+          # 生成器写死 4 lanes 会触发 dsi_host_attach 的 -EINVAL, 面板 probe 失败
+          s=s.replace('dsi->lanes = 4;', 'dsi->lanes = 3;')
+          assert 'dsi->lanes = 3;' in s, 'lanes patch failed'
           open(p,'w',encoding='utf8').write(s)
-          print('6.12 API compat patch applied')
+          print('6.12 API compat patch applied + lanes 3')
           PYEOF
 
       - name: Build kernel (Image.gz)
