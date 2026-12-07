@@ -1,0 +1,181 @@
+name: Build nt35590+USB-net boot.img (Idol 347)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Extract build assets from the uploaded zip
+        run: |
+          unzip -o repo/nt35590_cloud_build.zip -d assets
+          echo "==> assets:"; ls -l assets
+
+      - name: Checkout kernel source (v6.12.1-msm8916)
+        uses: actions/checkout@v4
+        with:
+          repository: msm8916-mainline/linux
+          ref: v6.12.1-msm8916
+          path: kernel
+
+      - name: Install aarch64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev python3 unzip
+
+      - name: Inject nt35590 driver + prepare config
+        working-directory: kernel
+        run: |
+          bash "$GITHUB_WORKSPACE/assets/apply_patch.sh"
+          P=drivers/gpu/drm/panel/msm8916-generated/panel-lenovo-nt35590.c
+          # 修 1: 生成器错误的 include 路径
+          sed -i 's|linux/device-id/of.h|linux/of.h|' "$P"
+          # 修 2: 6.13+ devm panel API -> 6.12 兼容 API
+          python3 - "$P" <<'PYEOF'
+          import sys
+          p=sys.argv[1]
+          s=open(p,encoding='utf8').read()
+          old1='\tctx = devm_drm_panel_alloc(dev, struct nt35590, panel,\n\t\t\t\t   &nt35590_panel_funcs,\n\t\t\t\t   DRM_MODE_CONNECTOR_DSI);\n\tif (IS_ERR(ctx))\n\t\treturn PTR_ERR(ctx);'
+          new1='\tctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);\n\tif (!ctx)\n\t\treturn -ENOMEM;\n\tdrm_panel_init(&ctx->panel, dev, &nt35590_panel_funcs,\n\t\t\t       DRM_MODE_CONNECTOR_DSI);'
+          old2='\tret = devm_drm_panel_add(dev, &ctx->panel);\n\tif (ret)\n\t\treturn ret;'
+          new2='\tdrm_panel_add(&ctx->panel);'
+          assert old1 in s, 'alloc pattern not found'
+          assert old2 in s, 'add pattern not found'
+          s=s.replace(old1,new1).replace(old2,new2)
+          # 修 3: DSI host endpoint data-lanes=<0 1 2> => num_data_lanes=3
+          # 生成器写死 4 lanes 会触发 dsi_host_attach 的 -EINVAL, 面板 probe 失败
+          s=s.replace('dsi->lanes = 4;', 'dsi->lanes = 3;')
+          assert 'dsi->lanes = 3;' in s, 'lanes patch failed'
+          open(p,'w',encoding='utf8').write(s)
+          print('6.12 API compat patch applied + lanes 3')
+          PYEOF
+
+      - name: Build kernel (Image.gz)
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          # 关键：消除 dirty git tree，否则 setlocalversion 会把 vermagic 加 "+" 后缀，
+          # 导致 ramdisk 里预编译的 msm.ko 等模块 vermagic 不匹配而加载失败(黑屏)。
+          rm -rf .git
+          make olddefconfig
+          # TB-7703N 的 userdata 是 mmcblk0p33, 默认 MINORS=32 会导致 p33 设备节点不存在
+          sed -i 's/^CONFIG_MMC_BLOCK_MINORS=.*/CONFIG_MMC_BLOCK_MINORS=64/' .config
+          grep '^CONFIG_MMC_BLOCK_MINORS=' .config
+          make LOCALVERSION= -j$(nproc) Image.gz
+          # 校验 vermagic 必须无 "+" 后缀（否则 ramdisk 的 msm.ko 会加载失败）
+          VERM=$(strings arch/arm64/boot/Image | grep -m1 'msm8916.*mod_unload' || true)
+          echo "kernel vermagic: $VERM"
+          if echo "$VERM" | grep -q 'msm8916+'; then
+            echo "ERROR: vermagic still has '+' suffix, modules will fail to load!"
+            exit 1
+          fi
+
+      - name: Build FULL idol347 DTB (USB enabled, mdss/gpu disabled)
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make olddefconfig
+          # 在完整板级 dts 上打补丁：保留 USB 控制器，禁用 mdss/gpu（出图靠 lk2nd simplefb）
+          DTS=arch/arm64/boot/dts/qcom/msm8916-alcatel-idol347.dts
+          python3 - "$DTS" <<'PYDT'
+          import sys
+          p=sys.argv[1]
+          s=open(p,encoding='utf8').read()
+          s=s.replace('&gpu {\n\tstatus = "okay";', '&gpu {\n\tstatus = "disabled";')
+          s=s.replace('&mdss {\n\tstatus = "okay";', '&mdss {\n\tstatus = "disabled";')
+          open(p,'w',encoding='utf8').write(s)
+          print('dts patched: gpu/mdss disabled')
+          PYDT
+          make dtbs
+          FULL=arch/arm64/boot/dts/qcom/msm8916-alcatel-idol347.dtb
+          ls -l $FULL
+          echo "=== verify USB node present ==="
+          dtc -I dtb -O dts $FULL 2>/dev/null | grep -A4 "usb@78d9000" | head -8 || true
+          echo "=== verify mdss status ==="
+          dtc -I dtb -O dts $FULL 2>/dev/null | grep -A2 "mdss@1a00000" | head -4 || true
+          cp $FULL ../full_idol347.dtb
+          echo "full dtb size: $(stat -c%s ../full_idol347.dtb)"
+
+      - name: Inject dmesg logger into ramdisk
+        run: |
+          python3 - assets/ramdisk.gz assets/ramdisk_diag.gz <<'PYEOF'
+          import sys, gzip
+          src, dst = sys.argv[1], sys.argv[2]
+          cpio = gzip.decompress(open(src, 'rb').read())
+          INJECT = r'''
+          pmos_logdump() {
+          	local tag="$1"
+          	[ -e /dev/block/mmcblk0p33 ] || mknod /dev/block/mmcblk0p33 b 179 33
+          	mkdir -p /mnt/log
+          	mount -t ext4 -o rw /dev/block/mmcblk0p33 /mnt/log 2>/dev/null || return 0
+          	mkdir -p /mnt/log/media/0/Download 2>/dev/null
+          	dmesg -s 524288 > "/mnt/log/media/0/Download/pmos_${tag}.txt" 2>&1
+          	cat /proc/modules > "/mnt/log/media/0/Download/pmos_${tag}_modules.txt" 2>&1
+          	cat /proc/cmdline > "/mnt/log/media/0/Download/pmos_${tag}_cmdline.txt" 2>&1
+          	sync
+          	umount /mnt/log 2>/dev/null
+          	return 0
+          }
+          pmos_logdump early
+          ( sleep 30; pmos_logdump final; reboot -f ) &
+          '''
+          AFTER_MODULES = '\npmos_logdump modules\n'
+          AFTER_FB = '\npmos_logdump framebuffer\n'
+          out = bytearray(); pos = 0; changed = False
+          while pos + 110 <= len(cpio):
+              if cpio[pos:pos+6] in (b'070701', b'070702'):
+                  nsz = int(cpio[pos+94:pos+102], 16)
+                  fsz = int(cpio[pos+54:pos+62], 16)
+                  name = cpio[pos+110:pos+110+nsz].split(b'\0')[0].decode('utf8', 'replace')
+                  ds = pos + ((110 + nsz + 3) // 4) * 4
+                  hdr = bytearray(cpio[pos:ds])
+                  data = bytes(cpio[ds:ds+fsz])
+                  nxt = ds + ((fsz + 3) // 4) * 4
+                  if name == 'TRAILER!!!':
+                      out += cpio[pos:]; break
+                  if name == 'init':
+                      lines = data.decode('utf8', 'replace').split('\n')
+                      new = []
+                      for ln in lines:
+                          new.append(ln)
+                          if ln.strip() == 'setup_mdev': new.append(INJECT)
+                          if ln.strip() == 'load_modules /lib/modules/initramfs.load': new.append(AFTER_MODULES)
+                          if ln.strip() == 'show_splash "Loading..."': new.append(AFTER_FB)
+                      data = '\n'.join(new).encode('utf8')
+                      hdr[54:62] = ('%08x' % len(data)).encode()
+                      changed = True
+                  out += hdr + data
+                  while len(out) % 4: out += b'\0'
+                  pos = nxt
+              else:
+                  pos += 1
+          assert changed, 'init not found in ramdisk'
+          open(dst, 'wb').write(gzip.compress(bytes(out), 9, mtime=0))
+          print('ramdisk logger injected:', len(out))
+          PYEOF
+          ls -l assets/ramdisk_diag.gz
+
+      - name: Repack boot.img
+        run: |
+          python3 assets/repack_bootimg.py \
+            kernel/arch/arm64/boot/Image.gz \
+            ../full_idol347.dtb \
+            assets/ramdisk_diag.gz \
+            boot_nt35590.img
+          ls -l boot_nt35590.img
+
+      - name: Upload boot.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot_usbnet
+          path: boot_nt35590.img
+          if-no-files-found: error
