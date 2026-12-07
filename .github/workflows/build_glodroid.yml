@@ -1,0 +1,88 @@
+name: Build GloDroid 6.10 kernel with nt35590 panel (TB-7703N)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo (assets)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Extract build assets
+        run: |
+          unzip -o repo/glodroid_kernel_build.zip -d assets
+          echo "==> assets:"; ls -l assets
+
+      - name: Checkout GloDroid kernel (vknecht aosp/v6.10-msm8916)
+        uses: actions/checkout@v4
+        with:
+          repository: vknecht/msm8916-mainline-linux
+          ref: aosp/v6.10-msm8916
+          path: kernel
+
+      - name: Install aarch64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev python3 unzip pahole
+
+      - name: Prepare config (GloDroid defconfig + fragments) + inject nt35590
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          # GloDroid BoardConfig: msm8916_defconfig + android.config + aosp.config fragments
+          make msm8916_defconfig
+          ./scripts/kconfig/merge_config.sh -m .config \
+            kernel/configs/android.config kernel/configs/aosp.config
+          make olddefconfig
+          # Inject nt35590 panel driver (patches Kconfig/Makefile/source + API compat)
+          bash "$GITHUB_WORKSPACE/assets/apply_nt35590.sh"
+          # Enable ONLY our panel built-in. Keep CONFIG_DRM_MSM=m and all other
+          # GloDroid options untouched -> vendor's prebuilt msm.ko (vermagic-matched)
+          # still loads and provides the msm DRM master driver.
+          python3 - <<'PYEOF'
+          import re
+          p='.config'; s=open(p).read()
+          s=re.sub(r'^# CONFIG_DRM_PANEL_LENOVO_NT35590 is not set$', 'CONFIG_DRM_PANEL_LENOVO_NT35590=y', s, flags=re.M)
+          s=re.sub(r'^CONFIG_DRM_PANEL_LENOVO_NT35590=m$', 'CONFIG_DRM_PANEL_LENOVO_NT35590=y', s, flags=re.M)
+          if 'CONFIG_DRM_PANEL_LENOVO_NT35590=y' not in s:
+              s += '\nCONFIG_DRM_PANEL_LENOVO_NT35590=y\n'
+          open(p,'w').write(s)
+          for line in s.splitlines():
+              if 'NT35590' in line or 'CONFIG_DRM_MSM=' in line or 'MSM8916_GENERATED' in line:
+                  print(line)
+          PYEOF
+          # eliminate dirty tree so vermagic has no '+' (vendor modules must match)
+          rm -rf .git
+          make olddefconfig
+
+      - name: Build kernel (Image.gz)
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make LOCALVERSION= -j$(nproc) Image.gz
+          VERM=$(strings arch/arm64/boot/Image | grep -m1 'mod_unload' || true)
+          echo "vermagic: $VERM"
+          ls -l arch/arm64/boot/Image.gz
+
+      - name: Repack boot.img
+        run: |
+          python3 assets/repack_glodroid.py \
+            kernel/arch/arm64/boot/Image.gz \
+            assets/nt35590_dtb.bin \
+            assets/ramdisk.gz \
+            boot_glodroid_nt35590.img \
+            "lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888 clk_ignore_unused pd_ignore_unused lk2nd.pass-ramoops"
+          ls -l boot_glodroid_nt35590.img
+
+      - name: Upload boot.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot_glodroid_nt35590
+          path: boot_glodroid_nt35590.img
+          if-no-files-found: error
