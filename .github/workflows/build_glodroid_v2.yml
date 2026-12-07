@@ -108,6 +108,124 @@ jobs:
             assets/ramdisk.gz \
             boot_glodroid_nt35590_v2.img \
             "lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888 clk_ignore_unused pd_ignore_unused lk2nd.pass-ramoops"
+          ls -l boot_glodroid_nt35590_v2.img
+
+      - name: Upload boot.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot_glodroid_nt35590_v2
+          path: boot_glodroid_nt35590_v2.img
+          if-no-files-found: error
+name: Build GloDroid 6.10 kernel nt35590 (v2 / 6.10 API fix)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo (assets)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Extract build assets
+        run: |
+          unzip -o repo/glodroid_kernel_build.zip -d assets
+          echo "==> assets:"; ls -l assets
+
+      - name: Checkout GloDroid kernel (vknecht aosp/v6.10-msm8916)
+        uses: actions/checkout@v4
+        with:
+          repository: vknecht/msm8916-mainline-linux
+          ref: aosp/v6.10-msm8916
+          path: kernel
+
+      - name: Install aarch64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev python3 unzip pahole
+
+      - name: Prepare config (GloDroid defconfig + fragments) + inject nt35590
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          # GloDroid BoardConfig: msm8916_defconfig + android.config + aosp.config fragments
+          make msm8916_defconfig
+          ./scripts/kconfig/merge_config.sh -m .config \
+            kernel/configs/android.config kernel/configs/aosp.config
+          make olddefconfig
+          # Inject nt35590 panel driver (patches Kconfig/Makefile/source + API compat)
+          bash "$GITHUB_WORKSPACE/assets/apply_nt35590.sh"
+          # Convert 6.12-generated panel source to 6.10-native API (in-place)
+          python3 - <<'FIX610EOF'
+          import re
+          p='drivers/gpu/drm/panel/msm8916-generated/panel-lenovo-nt35590.c'
+          s=open(p,encoding='utf8').read()
+          s=s.replace('#include <linux/device-id/of.h>','#include <linux/of.h>')
+          s=s.replace('container_of_const(','container_of(')
+          s=re.sub(r'mipi_dsi_generic_write_seq_multi\(&dsi_ctx,\s*','mipi_dsi_generic_write_seq(dsi, ',s)
+          s=s.replace('mipi_dsi_dcs_set_display_off_multi(&dsi_ctx)','mipi_dsi_dcs_set_display_off(dsi)')
+          s=s.replace('mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx)','mipi_dsi_dcs_enter_sleep_mode(dsi)')
+          s=re.sub(r'mipi_dsi_usleep_range\(&dsi_ctx,\s*([^,]+),\s*([^)]+)\)',r'usleep_range(\1, \2)',s)
+          s=re.sub(r'mipi_dsi_msleep\(&dsi_ctx,\s*([^)]+)\)',r'msleep(\1)',s)
+          s=s.replace('\tstruct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };\n\n','')
+          s=s.replace('\treturn dsi_ctx.accum_err;\n','\treturn 0;\n')
+          s=s.replace('static int nt35590_on(struct nt35590 *ctx)\n{\n\tctx->dsi->mode_flags',
+                      'static int nt35590_on(struct nt35590 *ctx)\n{\n\tstruct mipi_dsi_device *dsi = ctx->dsi;\n\n\tctx->dsi->mode_flags')
+          s=s.replace('static int nt35590_off(struct nt35590 *ctx)\n{\n\tctx->dsi->mode_flags',
+                      'static int nt35590_off(struct nt35590 *ctx)\n{\n\tstruct mipi_dsi_device *dsi = ctx->dsi;\n\n\tctx->dsi->mode_flags')
+          s=s.replace('\treturn devm_mipi_dsi_attach(dev, dsi);',
+                      '\tret = mipi_dsi_attach(dsi);\n\tif (ret < 0) {\n\t\tdev_err(dev, "Failed to attach to DSI host: %d\\n", ret);\n\t\tdrm_panel_remove(&ctx->panel);\n\t\treturn ret;\n\t}\n\n\treturn 0;')
+          if 'static void nt35590_remove' not in s:
+              s=s.replace('static const struct of_device_id nt35590_of_match[]',
+                  'static void nt35590_remove(struct mipi_dsi_device *dsi)\n{\n\tstruct nt35590 *ctx = mipi_dsi_get_drvdata(dsi);\n\n\tmipi_dsi_detach(dsi);\n\tdrm_panel_remove(&ctx->panel);\n}\n\nstatic const struct of_device_id nt35590_of_match[]')
+              s=s.replace('\t.probe = nt35590_probe,\n','\t.probe = nt35590_probe,\n\t.remove = nt35590_remove,\n')
+          bad=[x for x in ['_multi(','device-id','container_of_const','devm_mipi_dsi_attach','accum_err'] if x in s]
+          assert not bad, 'leftover 6.12 API: %s' % bad
+          assert 'dsi->lanes = 3;' in s
+          open(p,'w',encoding='utf8').write(s)
+          print('6.10 conversion OK, %d bytes' % len(s))
+          FIX610EOF
+          # Enable ONLY our panel built-in. Keep CONFIG_DRM_MSM=m and all other
+          # GloDroid options untouched -> vendor's prebuilt msm.ko (vermagic-matched)
+          # still loads and provides the msm DRM master driver.
+          python3 - <<'PYEOF'
+          import re
+          p='.config'; s=open(p).read()
+          s=re.sub(r'^# CONFIG_DRM_PANEL_LENOVO_NT35590 is not set$', 'CONFIG_DRM_PANEL_LENOVO_NT35590=y', s, flags=re.M)
+          s=re.sub(r'^CONFIG_DRM_PANEL_LENOVO_NT35590=m$', 'CONFIG_DRM_PANEL_LENOVO_NT35590=y', s, flags=re.M)
+          if 'CONFIG_DRM_PANEL_LENOVO_NT35590=y' not in s:
+              s += '\nCONFIG_DRM_PANEL_LENOVO_NT35590=y\n'
+          open(p,'w').write(s)
+          for line in s.splitlines():
+              if 'NT35590' in line or 'CONFIG_DRM_MSM=' in line or 'MSM8916_GENERATED' in line:
+                  print(line)
+          PYEOF
+          # eliminate dirty tree so vermagic has no '+' (vendor modules must match)
+          rm -rf .git
+          make olddefconfig
+
+      - name: Build kernel (Image.gz)
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make LOCALVERSION= -j$(nproc) Image.gz
+          VERM=$(strings arch/arm64/boot/Image | grep -m1 'mod_unload' || true)
+          echo "vermagic: $VERM"
+          ls -l arch/arm64/boot/Image.gz
+
+      - name: Repack boot.img
+        run: |
+          python3 assets/repack_glodroid.py \
+            kernel/arch/arm64/boot/Image.gz \
+            assets/nt35590_dtb.bin \
+            assets/ramdisk.gz \
+            boot_glodroid_nt35590_v2.img \
+            "lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888 clk_ignore_unused pd_ignore_unused lk2nd.pass-ramoops"
           ls -l boot_glodroid_nt35590.img
 
       - name: Upload boot.img
